@@ -47,7 +47,7 @@ PYTHONPATH=src python3 -m chrome_rect_align.cli serve --host 127.0.0.1 --port 80
 3. `tank_cell_reducer`：基于 24 位定点量化 `decimal.Decimal` 的多整流槽位确定性分片归约与平行轴偏移合并，保证逐条、微批、合批、乱序、分片五态精确数值等价，并支持迟到挂具撤回。
 4. `plating_grad_sched`：整流器输出安培梯度微批累积、逻辑步边界统一全局范数限幅与余弦衰减调度，配合配方版本切换自动隔离旧版未提交梯度。
 5. `burn_edge_arbiter`：工件边角烧焦与针孔漂移风险打分、极端大/小分值防上下溢归一权重计算以及离群挂具隔离决策。
-6. `rectifier_ckpt_db`：SQLite WAL 持久化，维护 `bath_rule_versions`、`jig_commits` 与 `tank_checkpoints` 三张业务表，提供 `BEGIN IMMEDIATE` 乐观锁、幂等重放、撤回标记与版本回滚隔离。
+6. `rectifier_ckpt_db`：SQLite WAL 持久化，维护 `bath_rule_versions`、`jig_batch_ledger`、`jig_commits` 与 `tank_checkpoints` 四张业务表，提供 `BEGIN IMMEDIATE` 整批原子提交（同批各槽一并入账、任一冲突整批回滚）、有界锁等待期限、幂等重放、撤回标记与版本回滚隔离。
 7. `ampere_replay_bench`：合成高基线/掩码/极值采样负载、五态数值等价对拍器、故障重放验证器与 `tracemalloc` O(N) 内存时延基准。
 
 ## HTTP 接口说明
@@ -56,9 +56,9 @@ PYTHONPATH=src python3 -m chrome_rect_align.cli serve --host 127.0.0.1 --port 80
 
 - `GET /healthz`：健康检查与当前活跃配方版本号。
 - `GET /routes`：返回全部注册路由与方法说明。
-- `POST /api/v1/plating/jigs`：提交挂具采样微批，执行水位过滤、掩码隔离、分片归约、梯度更新、烧焦仲裁与检查点持久化。
+- `POST /api/v1/plating/jigs`：提交挂具采样微批，执行水位过滤、掩码隔离、分片归约、整流梯度预览、烧焦仲裁与**整批原子检查点持久化**——同批各槽在单事务内一并入账，任一槽乐观锁/摘要冲突则整批回滚；整流梯度步仅在入账成功后推进，被拒批次由现场按原 `commit_key` 补报。响应携带 `batch_commit_key` 与 `lock_wait_ms`，锁等待超时返回 `409 batch_lock_timeout`。
 - `GET /api/v1/plating/state`：查询活跃槽液配方版本与各整流槽当前检查点状态（均值、标准差、梯度范数、隔离数）。
-- `GET /api/v1/plating/audit`：查询最近提交账本 `jig_commits`、撤回记录与隔离摘要。
+- `GET /api/v1/plating/audit`：查询整批账本 `jig_batch_ledger`、槽级提交账本 `jig_commits`、撤回记录与隔离摘要。
 - `POST /api/v1/plating/rollback`：切换或回滚活跃 `bath_rule_versions`，自动隔离回滚前版本的槽位累积器与梯度缓存。
 - `POST /api/v1/plating/retract`：按 `commit_key` 撤回迟到或异常挂具批次并原子回算槽位检查点。
 

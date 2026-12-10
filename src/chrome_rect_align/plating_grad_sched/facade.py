@@ -149,5 +149,37 @@ class PlatingGradScheduler:
         self._steps[tank_id] = idx + 1
         return commit_gradient_step(acc, self._config, idx)
 
+    def preview_commit(self, tank_id: str, step_index: int | None = None) -> RectifierStepUpdate:
+        """Compute the rectifier step update without consuming the pending accumulator.
+
+        Pure read over scheduler state: a batch whose persistence is rejected
+        afterwards leaves the accumulator and step counter untouched, so a
+        later retry produces exactly the same rectifier current adjustment.
+        """
+        acc = self._accumulators.get(tank_id)
+        if acc is None or acc.rule_version != self._config.rule_version:
+            acc = empty_grad_accumulator(tank_id, self._config.rule_version)
+        idx = self._steps.get(tank_id, 0) if step_index is None else step_index
+        return commit_gradient_step(acc, self._config, idx)
+
+    def advance_step(self, tank_id: str, step_index: int | None = None) -> RectifierStepUpdate:
+        """Consume the pending accumulator only after the batch has durably committed.
+
+        Mirrors :meth:`commit` but is invoked strictly post-commit so rectifier
+        output state never advances for a rejected batch.
+        """
+        return self.commit(tank_id, step_index)
+
+    def discard_pending(self, tank_ids: Sequence[str]) -> None:
+        """Drop preview accumulators for rejected/replayed tanks without touching steps.
+
+        Used when a batch commit is rolled back or served as an idempotent replay:
+        the in-flight gradient numerators are discarded while the committed step
+        counter stays untouched, so a later retry accumulates a clean batch and
+        yields the same rectifier current as if the attempt had never happened.
+        """
+        for tank_id in tank_ids:
+            self._accumulators.pop(tank_id, None)
+
     def pending_tanks(self) -> tuple[str, ...]:
         return tuple(sorted(self._accumulators))

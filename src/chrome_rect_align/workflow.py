@@ -13,7 +13,7 @@ from .anode_jig_loader import AnodeJigLoader, JigCurrentSample, LoaderPolicy, pa
 from .bath_ampere_norm import BathAmpereNormalizer, BathNormRule, normalize_tank_samples
 from .burn_edge_arbiter import BurnArbiterPolicy, BurnEdgeArbiter
 from .plating_grad_sched import GradSchedConfig, PlatingGradScheduler
-from .rectifier_ckpt_db import BathRuleVersion, RectifierCheckpointStore
+from .rectifier_ckpt_db import BathRuleVersion, RectifierCheckpointStore, TankBatchPlan
 from .tank_cell_reducer import (
     TankCellReducer,
     empty_accumulator,
@@ -38,6 +38,8 @@ class BatchAlignmentOutcome:
     idempotent_replays: int
     tank_results: dict[str, dict[str, Any]]
     payload_digest: str
+    batch_commit_key: str
+    lock_wait_ms: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -46,14 +48,19 @@ class BatchAlignmentOutcome:
             "active_count": self.active_count, "masked_count": self.masked_count,
             "future_quarantined": self.future_quarantined, "idempotent_replays": self.idempotent_replays,
             "tanks": self.tank_results, "payload_digest": self.payload_digest,
+            "batch_commit_key": self.batch_commit_key, "lock_wait_ms": self.lock_wait_ms,
         }
 
 
 class PlatingAlignmentWorkflow:
     """Coordinates all 7 domain modules with rule-version propagation and SQLite WAL."""
 
-    def __init__(self, db_path: str | Path = ":memory:") -> None:
-        self._store = RectifierCheckpointStore(db_path=db_path)
+    def __init__(
+        self, db_path: str | Path = ":memory:", *, lock_wait_timeout_ms: float = 5_000.0
+    ) -> None:
+        self._store = RectifierCheckpointStore(
+            db_path=db_path, lock_wait_timeout_ms=lock_wait_timeout_ms
+        )
         rule = self._store.get_active_rule()
         self._active_rule = rule
         self._loader = AnodeJigLoader(LoaderPolicy(watermark_ms=1_700_000_100_000))
@@ -112,15 +119,29 @@ class PlatingAlignmentWorkflow:
         self, samples: Sequence[JigCurrentSample], *, watermark_ms: int,
         commit_key: str | None = None, expected_state_versions: dict[str, int] | None = None,
     ) -> BatchAlignmentOutcome:
+        """Align and atomically commit one multi-tank jig batch.
+
+        All per-tank deltas, rectifier step previews and burn decisions are
+        computed before any durable write. The store then applies every tank in
+        a single all-or-nothing transaction; rectifier gradient steps advance
+        only for tanks whose commit actually lands. On rollback (optimistic-lock
+        or digest conflict) no checkpoint changes and no step counter advances,
+        so the next batch's rectifier current is identical to a never-attempted
+        run. Out-of-order or interrupted shards converge to the same state as a
+        full batch thanks to the associative Decimal accumulator merge.
+        """
         self._loader.update_watermark(watermark_ms)
         partition = self._loader.load(samples)
         rule_ver = self._active_rule.rule_version
-        base_key = commit_key if commit_key else f"batch-v{rule_ver}-{watermark_ms}-{partition.payload_digest[:12]}"
+        batch_key = commit_key if commit_key else f"batch-v{rule_ver}-{watermark_ms}-{partition.payload_digest[:12]}"
         grouped = partition_by_tank_and_shard(partition)
-        tank_results: dict[str, dict[str, Any]] = {}
-        idempotent_replays = 0
+        tank_ids = sorted(grouped)
 
-        for tank_id in sorted(grouped):
+        # Phase 1: pure, non-destructive per-tank computation. Gradient previews
+        # do not consume scheduler accumulators or move the step counter.
+        plans: list[TankBatchPlan] = []
+        previews: dict[str, Any] = {}
+        for tank_id in tank_ids:
             shards = grouped[tank_id]
             delta_acc = empty_accumulator(tank_id, rule_ver)
             tank_samples = []
@@ -130,35 +151,68 @@ class PlatingAlignmentWorkflow:
                 delta_acc = merge_accumulators(delta_acc, reduce_shard(tank_id, shard_samples, rule_ver))
                 self._scheduler.accumulate(tank_id, shard_samples)
 
-            grad_update = self._scheduler.commit(tank_id)
+            grad_update = self._scheduler.preview_commit(tank_id)
             delta_summary = summarize_accumulator(delta_acc)
             norm_batch = normalize_tank_samples(
                 tank_id, tank_samples, self._normalizer.rule, precomputed_stats=to_baseline_stats(delta_acc)
             )
             burn_report = self._arbiter.evaluate(norm_batch, delta_summary)
-            tank_commit_key = f"{base_key}:{tank_id}"
+            tank_commit_key = f"{batch_key}:{tank_id}"
             tank_digest = hashlib.sha256(
                 f"{tank_id}|{rule_ver}|{delta_summary.digest}|{len(tank_samples)}".encode("utf-8")
             ).hexdigest()[:24]
-            commit_res = self._store.commit_tank_batch(
-                commit_key=tank_commit_key, tank_id=tank_id, rule_version=rule_ver,
-                watermark_ms=watermark_ms, sample_count=len(tank_samples), payload_digest=tank_digest,
-                delta_accum=delta_acc, grad_update=grad_update, burn_report=burn_report,
-                expected_state_version=expected_state_versions.get(tank_id) if expected_state_versions else None,
+            plans.append(
+                TankBatchPlan(
+                    tank_id=tank_id, commit_key=tank_commit_key, watermark_ms=watermark_ms,
+                    sample_count=len(tank_samples), payload_digest=tank_digest, delta_accum=delta_acc,
+                    grad_update=grad_update, burn_report=burn_report,
+                    expected_state_version=expected_state_versions.get(tank_id) if expected_state_versions else None,
+                )
             )
-            if commit_res.idempotent_replay:
+            previews[tank_id] = (grad_update, burn_report)
+
+        if not plans:
+            return BatchAlignmentOutcome(
+                batch_key, rule_ver, watermark_ms, len(samples), len(partition.active_samples),
+                len(partition.masked_samples), len(partition.future_quarantined), 0,
+                {}, partition.payload_digest, batch_key, 0,
+            )
+
+        # Phase 2: single atomic multi-tank commit. Any conflict rolls back all
+        # tanks; the exception propagates before any rectifier step advances.
+        try:
+            batch_outcome = self._store.commit_jig_batch(
+                batch_commit_key=batch_key, rule_version=rule_ver, watermark_ms=watermark_ms,
+                payload_digest=partition.payload_digest, tank_plans=plans,
+            )
+        except Exception:
+            self._scheduler.discard_pending(tank_ids)
+            raise
+
+        # Phase 3: rectifier outputs advance strictly according to commit results.
+        tank_results: dict[str, dict[str, Any]] = {}
+        idempotent_replays = 0
+        for outcome in batch_outcome.tank_outcomes:
+            tank_id = outcome.checkpoint.tank_id
+            grad_update, burn_report = previews[tank_id]
+            if outcome.idempotent_replay:
+                # Replay: durable state already advanced on the original attempt;
+                # drop the preview buffer without moving the step counter again.
+                self._scheduler.discard_pending((tank_id,))
                 idempotent_replays += 1
+            else:
+                grad_update = self._scheduler.advance_step(tank_id)
             tank_results[tank_id] = {
-                "commit_key": tank_commit_key, "idempotent_replay": commit_res.idempotent_replay,
-                "state_version": commit_res.checkpoint.state_version,
-                "summary": summarize_accumulator(commit_res.checkpoint.accumulator).to_dict(),
+                "commit_key": outcome.commit_key, "idempotent_replay": outcome.idempotent_replay,
+                "state_version": outcome.checkpoint.state_version,
+                "summary": summarize_accumulator(outcome.checkpoint.accumulator).to_dict(),
                 "gradient": grad_update.to_dict(), "burn": burn_report.to_dict(),
             }
 
         return BatchAlignmentOutcome(
-            base_key, rule_ver, watermark_ms, len(samples), len(partition.active_samples),
+            batch_key, rule_ver, watermark_ms, len(samples), len(partition.active_samples),
             len(partition.masked_samples), len(partition.future_quarantined), idempotent_replays,
-            tank_results, partition.payload_digest,
+            tank_results, partition.payload_digest, batch_key, batch_outcome.lock_wait_ms,
         )
 
     def retract_commit(self, commit_key: str) -> dict[str, Any]:
@@ -176,12 +230,15 @@ class PlatingAlignmentWorkflow:
 
     def get_audit_snapshot(self, limit: int = 30) -> dict[str, Any]:
         commits = self._store.list_commits(limit=limit)
+        batch_commits = self._store.list_batch_commits(limit=limit)
         ckpts = self._store.list_checkpoints(self._active_rule.rule_version)
         return {
             "active_rule_version": self._active_rule.rule_version,
             "commits": [c.to_dict() for c in commits],
+            "batch_commits": [c.to_dict() for c in batch_commits],
             "summary": {
                 "commit_count": len(commits), "retracted_count": sum(1 for c in commits if c.retracted),
+                "batch_commit_count": len(batch_commits),
                 "total_burn_quarantined": sum(c.burn_quarantined for c in ckpts),
                 "checkpoint_tanks": [c.tank_id for c in ckpts],
             },

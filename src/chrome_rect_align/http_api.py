@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .anode_jig_loader import JigCurrentSample
 from .rectifier_ckpt_db import (
+    BatchLockTimeoutError,
     CommitConflictError,
     CommitNotFoundError,
     OptimisticLockError,
@@ -103,6 +104,13 @@ class PlatingHttpRouter:
             return HTTPStatus.OK.value, outcome.to_dict()
         except (KeyError, TypeError, ValueError) as exc:
             return HTTPStatus.BAD_REQUEST.value, {"error": "invalid_payload", "detail": str(exc)}
+        except BatchLockTimeoutError as exc:
+            return HTTPStatus.CONFLICT.value, {
+                "error": "batch_lock_timeout",
+                "detail": str(exc),
+                "resubmission_required": True,
+                "lock_wait_timeout_ms": self._workflow.store.lock_wait_timeout_ms,
+            }
         except (OptimisticLockError, CommitConflictError) as exc:
             return HTTPStatus.CONFLICT.value, {"error": "conflict", "detail": str(exc)}
 

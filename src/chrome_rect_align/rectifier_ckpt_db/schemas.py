@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from chrome_rect_align.burn_edge_arbiter.schemas import TankBurnReport
+from chrome_rect_align.plating_grad_sched.schemas import RectifierStepUpdate
 from chrome_rect_align.tank_cell_reducer.schemas import TankCellAccumulator
 
 
@@ -14,6 +16,10 @@ class CheckpointStoreError(Exception):
 
 class OptimisticLockError(CheckpointStoreError):
     """Raised when expected_state_version does not match the persisted checkpoint."""
+
+
+class BatchLockTimeoutError(CheckpointStoreError):
+    """Raised when the bounded write-lock wait deadline elapses under contention."""
 
 
 class CommitConflictError(CheckpointStoreError):
@@ -95,6 +101,54 @@ class CommitOutcome:
     commit_key: str
     idempotent_replay: bool
     checkpoint: TankCheckpointRecord
+
+
+@dataclass(frozen=True)
+class JigBatchCommitRecord:
+    """Idempotent ledger entry for one atomic multi-tank jig batch submission."""
+
+    batch_commit_key: str
+    rule_version: int
+    watermark_ms: int
+    tank_count: int
+    sample_count: int
+    active_count: int
+    payload_digest: str
+    status: str
+    retracted: bool
+    committed_at_ms: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class TankBatchPlan:
+    """Precomputed per-tank deltas for one atomic batch commit."""
+
+    tank_id: str
+    commit_key: str
+    watermark_ms: int
+    sample_count: int
+    payload_digest: str
+    delta_accum: TankCellAccumulator
+    grad_update: RectifierStepUpdate
+    burn_report: TankBurnReport
+    expected_state_version: int | None = None
+
+
+@dataclass(frozen=True)
+class JigBatchCommitOutcome:
+    """Result of an all-or-nothing multi-tank batch commit."""
+
+    batch_commit_key: str
+    idempotent_replay: bool
+    lock_wait_ms: int
+    tank_outcomes: tuple[CommitOutcome, ...]
+
+    @property
+    def checkpoints(self) -> tuple[TankCheckpointRecord, ...]:
+        return tuple(outcome.checkpoint for outcome in self.tank_outcomes)
 
 
 @dataclass(frozen=True)

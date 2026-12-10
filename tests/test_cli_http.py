@@ -142,6 +142,89 @@ class TestCliAndHttpApi(unittest.TestCase):
         finally:
             wf.close()
 
+    def test_http_multi_tank_batch_commits_atomically_and_conflict_returns_409(self) -> None:
+        wf = PlatingAlignmentWorkflow(":memory:")
+        try:
+            router = PlatingHttpRouter(wf)
+            req = {
+                "commit_key": "http-atomic-1",
+                "watermark_ms": 10_000,
+                "samples": [
+                    {"tank_id": "TANK-CR01", "shard_id": "SHARD-A", "jig_id": "J1",
+                     "sample_seq": 1, "sample_ts_ms": 9500, "current_density_ma": 100_000_002.0, "bath_temp_c": 55.0},
+                    {"tank_id": "TANK-CR02", "shard_id": "SHARD-B", "jig_id": "J2",
+                     "sample_seq": 2, "sample_ts_ms": 9600, "current_density_ma": 100_000_004.0, "bath_temp_c": 55.4},
+                ],
+            }
+            status, body = router.dispatch("POST", "/api/v1/plating/jigs", req)
+            self.assertEqual(status, 200)
+            self.assertEqual(set(body["tanks"]), {"TANK-CR01", "TANK-CR02"})
+            self.assertEqual(body["batch_commit_key"], "http-atomic-1")
+            self.assertIn("lock_wait_ms", body)
+
+            # Stale expected version on one tank rejects the entire batch with 409;
+            # neither tank checkpoint may have advanced.
+            conflict_req = {
+                "commit_key": "http-atomic-2",
+                "watermark_ms": 10_000,
+                "expected_state_versions": {"TANK-CR01": 0, "TANK-CR02": 0},
+                "samples": [
+                    {"tank_id": "TANK-CR01", "shard_id": "SHARD-A", "jig_id": "J3",
+                     "sample_seq": 3, "sample_ts_ms": 9500, "current_density_ma": 100_000_008.0, "bath_temp_c": 55.0},
+                    {"tank_id": "TANK-CR02", "shard_id": "SHARD-B", "jig_id": "J4",
+                     "sample_seq": 4, "sample_ts_ms": 9600, "current_density_ma": 100_000_001.0, "bath_temp_c": 55.4},
+                ],
+            }
+            # TANK-CR01 is already at version 1, so expecting 0 is stale.
+            status_conf, body_conf = router.dispatch("POST", "/api/v1/plating/jigs", conflict_req)
+            self.assertEqual(status_conf, 409)
+            self.assertEqual(body_conf["error"], "conflict")
+
+            state_status, state = router.dispatch("GET", "/api/v1/plating/state")
+            self.assertEqual(state_status, 200)
+            self.assertEqual(len(state["checkpoints"]), 2)
+            self.assertTrue(all(c["state_version"] == 1 for c in state["checkpoints"]))
+
+            audit_status, audit = router.dispatch("GET", "/api/v1/plating/audit?limit=10")
+            self.assertEqual(audit_status, 200)
+            self.assertEqual(audit["summary"]["batch_commit_count"], 1)
+            self.assertEqual(audit["summary"]["commit_count"], 2)
+        finally:
+            wf.close()
+
+    def test_http_lock_wait_timeout_returns_conflict_with_resubmission_hint(self) -> None:
+        wf = PlatingAlignmentWorkflow(":memory:", lock_wait_timeout_ms=250.0)
+        router = PlatingHttpRouter(wf)
+        release = threading.Event()
+        holder_done = threading.Event()
+
+        def hold_write_lock() -> None:
+            with wf.store._write_tx():  # noqa: SLF001 - deliberate contention probe
+                release.set()
+                holder_done.wait(timeout=2.0)
+
+        thread = threading.Thread(target=hold_write_lock)
+        thread.start()
+        self.assertTrue(release.wait(timeout=2.0))
+        try:
+            req = {
+                "commit_key": "http-lock-1",
+                "watermark_ms": 10_000,
+                "samples": [
+                    {"tank_id": "TANK-CR01", "shard_id": "SHARD-A", "jig_id": "J1",
+                     "sample_seq": 1, "sample_ts_ms": 9500, "current_density_ma": 100_000_002.0, "bath_temp_c": 55.0},
+                ],
+            }
+            status, body = router.dispatch("POST", "/api/v1/plating/jigs", req)
+            self.assertEqual(status, 409)
+            self.assertEqual(body["error"], "batch_lock_timeout")
+            self.assertTrue(body["resubmission_required"])
+            self.assertEqual(body["lock_wait_timeout_ms"], 250.0)
+        finally:
+            holder_done.set()
+            thread.join(timeout=2.0)
+            wf.close()
+
     def test_ephemeral_localhost_http_server_smoke(self) -> None:
         wf = PlatingAlignmentWorkflow(":memory:")
         server = create_http_server("127.0.0.1", 0, wf)

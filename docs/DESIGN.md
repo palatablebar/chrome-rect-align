@@ -49,13 +49,22 @@ cli.py ──► workflow.py, http_api.py, ampere_replay_bench
 
 `burn_edge_arbiter` 对槽内有效挂具的边角烧焦综合得分先减去组内最大值，再在安全指数下界内求归一权重，确保极端正负分值均不出现 `OverflowError`、`inf` 或 `NaN`，且所有有效挂具权重之和稳定为 `1.0`。
 
-### 3.4 SQLite WAL 事务与版本状态传播
+### 3.4 SQLite WAL 事务、整批原子入账与版本状态传播
 
-`rectifier_ckpt_db` 开启 `PRAGMA journal_mode=WAL` 与 `BEGIN IMMEDIATE` 写事务，通过三张表支撑完整状态传播：
+`rectifier_ckpt_db` 开启 `PRAGMA journal_mode=WAL` 与 `BEGIN IMMEDIATE` 写事务，通过四张表支撑完整状态传播：
 
 - `bath_rule_versions`：管理铬酐槽液目标电流密度、容许漂移阈值、烧焦隔离阈值、梯度限幅与学习率，全局同一时刻仅有一个 `ACTIVE` 版本，并向下游 `bath_ampere_norm`、`plating_grad_sched`、`burn_edge_arbiter` 传播。
-- `jig_commits`：以 `commit_key` 主键实现幂等去重（相同摘要重放返回幂等命中，冲突摘要报错）并记录撤回状态。
+- `jig_batch_ledger`：以 `batch_commit_key` 主键记录每次挂具上报的整批幂等账本（槽位数、样本数、整批摘要），是整批 all-or-nothing 语义的锚点。
+- `jig_commits`：以 `commit_key`（形如 `批次键:槽号`）主键实现每槽幂等去重（相同摘要重放返回幂等命中，冲突摘要报错）并记录撤回状态。
 - `tank_checkpoints`：以 `(tank_id, rule_version)` 复合主键存储检查点与递增 `state_version`，写入时强制校验 `expected_state_version`，并天然隔离不同配方版本的历史累积状态。
+
+整批提交流程分三阶段，杜绝"一个槽版本冲突、另一个槽已更新"的撕裂状态：
+
+1. **纯计算阶段（无副作用）**：工作流先在内存中完成全部槽位的分片归约、烧焦仲裁，并通过 `PlatingGradScheduler.preview_commit` 非破坏式预览整流梯度步——不消费累积器、不推进步计数。
+2. **整批事务阶段（all-or-nothing）**：`commit_jig_batch` 在单个 `BEGIN IMMEDIATE` 事务内先校验全部槽位的幂等摘要与乐观锁版本，任一不符立即回滚整批；全部通过后才逐槽写 `jig_commits` 与 `tank_checkpoints`，最后写 `jig_batch_ledger` 并提交。
+3. **整流推进阶段（只随入账结果）**：事务成功后才对每个新入账槽位调用 `advance_step` 消费梯度缓冲并推进步计数；幂等重放或事务回滚时仅 `discard_pending` 丢弃预览缓冲，步计数保持不变。因此旧批被拒后现场补报，下一批的整流电流与该批从未被尝试时完全相同。
+
+写锁等待通过 `threading.RLock.acquire(timeout=lock_wait_timeout_ms)` 设定有界期限（默认 5000ms，可构造注入），超时抛出 `BatchLockTimeoutError` 由现场补报整批，避免争用线程无限期拖慢上报；实际等待毫秒数经 `JigBatchCommitOutcome.lock_wait_ms` 与 HTTP 响应回传。
 
 ### 3.5 有界流式内存控制
 

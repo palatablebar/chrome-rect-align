@@ -33,12 +33,16 @@
 
 - 数据库路径可配置为本地文件路径或 `:memory:`，文件模式下默认启用 WAL 模式。
 - 写事务统一使用 `BEGIN IMMEDIATE`，防止多写者读改写竞态。
+- **整批原子入账**：一次挂具上报中所有槽位在同一个写事务内全部成功或全部回滚（all-or-nothing）。任一槽位触发乐观锁或摘要冲突时，整批回滚，`jig_commits`、`jig_batch_ledger` 与 `tank_checkpoints` 均不产生半批残留；整流梯度步仅在事务成功落库后推进，事务回滚时步计数与累积缓冲保持入账前状态，被拒批次由现场按原 `commit_key` 补报。
+- **有界锁等待期限**：写锁等待受 `lock_wait_timeout_ms`（默认 5000ms）约束，超时后整批拒绝并返回 `BatchLockTimeoutError`（HTTP 409 `batch_lock_timeout`，携带 `resubmission_required`），不无限期阻塞上报线程；等待时长通过响应字段 `lock_wait_ms` 回传。
 - `commit_key` 幂等：
-  - 首次提交写入 `jig_commits` 并推进 `tank_checkpoints.state_version`。
-  - 相同 `commit_key` 且 `payload_digest` 一致时返回幂等结果，`state_version` 与统计量不变。
-  - 相同 `commit_key` 但 `payload_digest` 不一致时拒绝写入并抛出冲突错误。
-- 乐观锁：调用方传入 `expected_state_version` 且与库内当前版本不符时，事务回滚并抛出乐观锁错误。
+  - 首次批次提交写入 `jig_batch_ledger` 与每槽 `jig_commits`，并推进各 `tank_checkpoints.state_version`。
+  - 相同 `commit_key` 且 `payload_digest` 一致时返回幂等结果，`state_version`、统计量与整流步计数不变（预览缓冲被丢弃，不重复推进整流步）。
+  - 相同 `commit_key` 但 `payload_digest` 不一致时拒绝整批并抛出冲突错误。
+- 乐观锁：调用方按槽传入 `expected_state_versions` 且任一槽与库内当前版本不符时，整批事务回滚并抛出乐观锁错误。
 - 版本回滚：切换到历史 `rule_version` 后，下游归一化、梯度累积与烧焦仲裁立即采用目标版本参数，槽位读取目标版本对应的隔离检查点，不受废弃版本数据干扰。
+- **乱序与中断续跑等价**：分片归约满足交换律与结合律，高基线下乱序分片到达或中断后分批续跑，收敛后的槽况（均值、方差、烧焦权重）与整流输出与整批一次入账一致（误差 `< 1e-12`）。
+- **有界内存**：仅保留单批槽级摘要与固定窗口审计记录（含 `jig_batch_ledger` 批次账本），峰值内存随单批规模线性 `O(N)` 增长，不保留全量历史样本矩阵。
 
 ## 4. CLI 与 HTTP 契约
 
@@ -53,9 +57,9 @@
 
 - `GET /healthz` -> `200 {"status": "ok", "active_rule_version": ...}`
 - `GET /routes` -> `200 {"routes": [...]}`
-- `POST /api/v1/plating/jigs` -> `200`（成功/幂等重放） / `400`（参数错误） / `409`（乐观锁或摘要冲突）
+- `POST /api/v1/plating/jigs` -> `200`（成功/幂等重放，响应含 `batch_commit_key`、`lock_wait_ms` 与每槽 `tanks`） / `400`（参数错误） / `409`（乐观锁或摘要冲突 `conflict`；锁等待超时 `batch_lock_timeout` 并提示现场补报）
 - `GET /api/v1/plating/state` -> `200 {"active_rule": ..., "checkpoints": [...]}`
-- `GET /api/v1/plating/audit` -> `200 {"commits": [...], "summary": {...}}`
+- `GET /api/v1/plating/audit` -> `200 {"commits": [...], "batch_commits": [...], "summary": {...}}`
 - `POST /api/v1/plating/rollback` -> `200 {"previous_version": ..., "active_version": ...}` / `404`（目标版本不存在）
 - `POST /api/v1/plating/retract` -> `200 {"retracted": true, "checkpoint": ...}` / `404`（记录不存在）
 - 未知路径 -> `404 {"error": "not_found", "path": ...}`
